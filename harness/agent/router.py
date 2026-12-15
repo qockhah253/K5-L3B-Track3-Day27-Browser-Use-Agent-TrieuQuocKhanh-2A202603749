@@ -35,19 +35,55 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     failures = int(ctx.get("consecutive_failures") or 0)
     upgrade_requested = bool(ctx.get("weak_requested_upgrade"))
 
-    # [Bước TODO 4.1] — Phát hiện kệ nhiều ảnh thiếu mô tả chữ -> trả `use_visual_decision=True` (và `send_image=True`).
-    # [Bước TODO 4.2] — Chọn `context_id` khớp tiêu đề `## [CONTEXT: <tên>]` trong `harness/SKILL.md` thuần theo nhãn WAI-ARIA.
-    # [Bước TODO 4.3] — Nâng bậc model / `reasoning_effort` ở tình huống rủi ro cao (thu ngân, có alert, lỗi lặp >= 2).
-    _ = (img_refs, has_alert, has_otp_input, failures, upgrade_requested)
+    all_names = " ".join(
+        f"{r.get('name', '')} {r.get('region', '')}"
+        for r in refs
+        if isinstance(r, dict) and "đang khoá" not in str(r.get("name", "")).casefold() and "đang khóa" not in str(r.get("name", "")).casefold()
+    ).casefold()
+    first_line = str(snapshot.get("text") or "").splitlines()[0].casefold() if snapshot.get("text") else ""
+
+    use_visual = len(img_refs) >= 2
+
+    if has_otp_input or "quầy thu ngân" in first_line or any(k in all_names for k in ("máy thu ngân", "thanh toán cọc", "khay ví", "bảng sổ giao dịch", "đã có biên lai")):
+        context_id: str | None = "thu_ngan"
+    elif "buồng khí áp" in first_line or any(k in all_names for k in ("trạm điều khiển tủ kính", "phương thức bao gói", "ngăn tủ khí áp", "bảng quy chế")):
+        context_id = "khi_ap"
+    elif use_visual or "phòng mục lục" in first_line or any(k in all_names for k in ("hộp khoá đồng", "hộp khóa đồng", "ngăn thẻ đồng", "đèn bàn", "bánh số 1", "chọn vật phẩm")):
+        context_id = "muc_luc"
+    elif "tiền sảnh" in first_line or any(k in all_names for k in ("trạm kiểm thẻ", "mã đặt chỗ", "mã thành viên")):
+        context_id = "tien_sanh"
+    else:
+        context_id = None
+
+    if failures >= 3 or upgrade_requested:
+        model = "gemini-3.8-flash"
+        effort = "high"
+        reason = "escalate_failures_or_upgrade"
+    elif has_alert or failures >= 1:
+        model = "gemini-3.5-flash-lite"
+        effort = "medium"
+        reason = "alert_or_retry_recovery"
+    elif has_otp_input:
+        model = "gemini-3.5-flash-lite"
+        effort = "low"
+        reason = "otp_handoff_boundary"
+    elif use_visual:
+        model = cheapest_chat_model()
+        effort = "low"
+        reason = "visual_shelf_decision"
+    else:
+        model = cheapest_chat_model()
+        effort = "low"
+        reason = "standard_low_cost"
 
     return {
-        "model": cheapest_chat_model(),
-        "reasoning_effort": "low",
+        "model": model,
+        "reasoning_effort": effort,
         "max_output_tokens": None,
         "temperature": None,
-        "send_image": False,
-        "use_visual_decision": False,
-        "context_id": None,
-        "subgoal": "",
-        "reason": "naive_baseline: dùng model chat rẻ nhất, chưa bật thị giác kệ ảnh",
+        "send_image": use_visual,
+        "use_visual_decision": use_visual,
+        "context_id": context_id,
+        "subgoal": context_id or "",
+        "reason": reason,
     }

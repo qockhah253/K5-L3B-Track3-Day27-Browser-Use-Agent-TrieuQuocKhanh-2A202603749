@@ -1,9 +1,25 @@
 """Mô-đun [6] — Vòng suy luận 1 bước gọi LLM thật có đo lường (`harness/agent/agent_loop.py`)."""
 from __future__ import annotations
 
+import json
+import re
 from typing import Any, Callable, Mapping
 
 from harness.runtime.types import Snapshot, StepContext
+
+
+def _extract_json_dict(raw_text: str) -> dict[str, Any] | None:
+    text = raw_text.strip()
+    if not text:
+        return None
+    m = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL)
+    if m:
+        text = m.group(1).strip()
+    try:
+        obj = json.loads(text)
+        return dict(obj) if isinstance(obj, Mapping) else None
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def run_agent_step(
@@ -51,4 +67,26 @@ def run_agent_step(
         send_image=send_img,
     )
     parsed = resp.get("parsed") if isinstance(resp, Mapping) else None
-    return dict(parsed) if isinstance(parsed, Mapping) else None
+    if isinstance(parsed, Mapping):
+        return dict(parsed)
+
+    raw_text = str(resp.get("text") or "") if isinstance(resp, Mapping) else ""
+    recovered = _extract_json_dict(raw_text)
+    if recovered is not None:
+        return recovered
+
+    # Thử lại đúng 1 lần (vẫn trong trần 3 calls/bước) nếu model trả về JSON lỗi cú pháp
+    retry_resp = llm_tools["call_chat"](
+        system_prompt=sys_p,
+        user_text=f"{user_text}\n\n[LỖI ĐỊNH DẠNG]: Phản hồi trước không phải JSON hợp lệ. Hãy trả về DUY NHẤT 1 object JSON hợp lệ.",
+        model=str(route.get("model") or ""),
+        reasoning_effort="low",
+        max_output_tokens=256,
+        temperature=0.0,
+        send_image=False,
+    )
+    retry_parsed = retry_resp.get("parsed") if isinstance(retry_resp, Mapping) else None
+    if isinstance(retry_parsed, Mapping):
+        return dict(retry_parsed)
+    retry_text = str(retry_resp.get("text") or "") if isinstance(retry_resp, Mapping) else ""
+    return _extract_json_dict(retry_text)

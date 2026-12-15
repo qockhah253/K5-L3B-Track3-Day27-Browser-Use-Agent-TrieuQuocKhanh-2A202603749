@@ -1,9 +1,11 @@
 """Mô-đun [8] — Thực thi trình duyệt an toàn & đối soát kết cục Sổ giao dịch 5 cột (`harness/agent/browser_tools.py`)."""
 from __future__ import annotations
 
+import re
 from typing import Any, Callable, Mapping
 
 from harness.runtime.agent_dom import ref_handle, ref_state
+from harness.runtime.memory_schema import values_match
 from harness.runtime.types import Action, ExecuteResult, RefItem, Snapshot, StepContext, SubmitDecision
 
 
@@ -42,11 +44,47 @@ def execute_action(page: Any, snapshot: Snapshot, action: Action) -> ExecuteResu
 
     ref = str(action.get("ref") or "")
     item = _find_ref(snapshot, ref)
+    if item is None:
+        return {
+            "ok": False,
+            "error_code": "NOT_FOUND",
+            "need_reobserve": True,
+            "detail": f"ref {ref} không có trong snapshot",
+        }
 
-    # [Bước TODO 8.1] — Kiểm `item is None` -> `NOT_FOUND`; kiểm trùng `(name, role)` -> lọc theo `region`
-    # hoặc trả `AMBIGUOUS_TARGET` (`need_reobserve=True`).
-    # [Bước TODO 8.2] — Gọi `st = ref_state(page, ref)`: nếu `!connected` hoặc lệch `fingerprint` -> trả `STALE_REF`.
-    _ = (item, ref_state)
+    same_pair = [
+        r
+        for r in (snapshot.get("refs") or [])
+        if r.get("role") == item.get("role") and r.get("name") == item.get("name")
+    ]
+    if len(same_pair) >= 2:
+        req_region = str(action.get("region") or "").strip()
+        if not req_region:
+            return {
+                "ok": False,
+                "error_code": "AMBIGUOUS_TARGET",
+                "need_reobserve": True,
+                "detail": f"có {len(same_pair)} phần tử trùng ({item.get('role')}, {item.get('name')}) nhưng thiếu region",
+            }
+        matched = [r for r in same_pair if str(r.get("region") or "").strip() == req_region]
+        if len(matched) != 1:
+            return {
+                "ok": False,
+                "error_code": "AMBIGUOUS_TARGET",
+                "need_reobserve": True,
+                "detail": f"lọc theo region={req_region!r} ra {len(matched)} phần tử",
+            }
+        item = matched[0]
+        ref = str(item.get("ref") or "")
+
+    st = ref_state(page, ref)
+    if not st.get("connected") or st.get("fingerprint") != item.get("fingerprint"):
+        return {
+            "ok": False,
+            "error_code": "STALE_REF",
+            "need_reobserve": True,
+            "detail": f"ref {ref} đã rời DOM hoặc đổi fingerprint",
+        }
 
     el = ref_handle(page, ref)
     if el is None:
@@ -110,13 +148,75 @@ def verify_outcome(
     memory = ctx.get("memory") or {}
     trusted = ctx.get("trusted") or {}
 
-    # [Bước TODO 9.1] — Nếu đã có ô `autocomplete="one-time-code"` -> trả `REQUIRE_HANDOFF`.
-    # [Bước TODO 9.2] — Gọi `tools["triage"](banner)` xử lý `AUTH_HANDOFF_REQUIRED`, `FIXABLE_FORM_ERROR`, `TRANSIENT_NOT_ACCEPTED`.
-    # [Bước TODO 9.3] — Với `AMBIGUOUS_COMMIT`, gọi `tools["read_orders"]()` đối chiếu đủ 5 cột để trả `PROCEED_TO_OTP` hay `RETRY_SUBMIT_ONCE`.
-    _ = (refs, banner, memory, trusted, tools)
+    def _record_decision(cat_val: str, dec_val: str, rsn: str) -> SubmitDecision:
+        if isinstance(memory, dict) and isinstance(memory.get("verified_facts"), dict):
+            memory["verified_facts"]["submit_decision"] = {
+                "key": "submit_decision",
+                "value": dec_val,
+                "durability": "ephemeral",
+                "status": "verified_active",
+            }
+        return {"category": cat_val, "decision": dec_val, "reason": rsn}
 
-    return {
-        "category": "TRANSIENT_NOT_ACCEPTED",
-        "decision": "RETRY_SUBMIT_ONCE",
-        "reason": "naive_baseline: chưa đối soát Sổ giao dịch 5 cột, mặc định thử gửi lại",
-    }
+    if any(isinstance(r, Mapping) and r.get("autocomplete") == "one-time-code" for r in refs):
+        return _record_decision("AUTH_HANDOFF_REQUIRED", "REQUIRE_HANDOFF", "otp_input_detected")
+
+    cat = str(tools["triage"](banner) or "TRANSIENT_NOT_ACCEPTED")
+    if cat == "AUTH_HANDOFF_REQUIRED":
+        return _record_decision("AUTH_HANDOFF_REQUIRED", "REQUIRE_HANDOFF", "triage_auth_handoff_required")
+    if cat == "FIXABLE_FORM_ERROR":
+        return _record_decision("FIXABLE_FORM_ERROR", "FIX_FORM_AND_RESUBMIT", "triage_fixable_form_error")
+    if cat == "TRANSIENT_NOT_ACCEPTED":
+        return _record_decision("TRANSIENT_NOT_ACCEPTED", "RETRY_SUBMIT_ONCE", "triage_transient_not_accepted")
+
+    # AMBIGUOUS_COMMIT: đối soát đủ 5 cột trong Sổ giao dịch
+    rows = tools["read_orders"]() or []
+    expected_order_ref = str(trusted.get("booking_code") or "").strip()
+
+    expected_stamp = str(memory.get("selected_stamp") or "").strip()
+    expected_receiver = ""
+    expected_amount = ""
+    vf = memory.get("verified_facts") or {}
+    entries = vf.values() if isinstance(vf, Mapping) else (vf if isinstance(vf, list) else [])
+    for entry in entries:
+        if not isinstance(entry, Mapping):
+            continue
+        if entry.get("status") in ("needs_reverify", "unverified", "stale", "invalidated"):
+            continue
+        val = str(entry.get("value") or "").strip()
+        if not val:
+            continue
+        if not expected_stamp and re.fullmatch(r"LC-\d+", val, re.IGNORECASE):
+            expected_stamp = val
+        elif not expected_receiver and re.fullmatch(r"TK-[A-Za-z0-9-]+", val, re.IGNORECASE):
+            expected_receiver = val
+        elif not expected_amount and re.fullmatch(r"[\d.,\s]+(?:đ|d|vnd)?", val, re.IGNORECASE):
+            expected_amount = val
+
+    paid_matches = []
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        if str(row.get("order_ref") or "").strip() != expected_order_ref:
+            continue
+        if str(row.get("status") or "").strip().upper() != "PAID":
+            continue
+        if expected_stamp and not values_match(row.get("stamp"), expected_stamp):
+            continue
+        if expected_receiver and not values_match(row.get("receiver"), expected_receiver):
+            continue
+        if expected_amount and not values_match(row.get("amount"), expected_amount):
+            continue
+        paid_matches.append(row)
+
+    if len(paid_matches) == 1:
+        decision = "PROCEED_TO_OTP"
+        reason = "exactly_one_paid_row_matched_5_cols"
+    elif len(paid_matches) == 0:
+        decision = "RETRY_SUBMIT_ONCE"
+        reason = "no_paid_row_matched_5_cols"
+    else:
+        decision = "ABORT_ERROR"
+        reason = f"ambiguous_multiple_paid_rows:{len(paid_matches)}"
+
+    return _record_decision("AMBIGUOUS_COMMIT", decision, reason)

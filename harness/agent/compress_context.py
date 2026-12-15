@@ -1,9 +1,14 @@
 """Mô-đun [5] — Nén & tổ chức ngữ cảnh gửi cho LLM ở mỗi bước (`harness/agent/compress_context.py`)."""
 from __future__ import annotations
 
+import re
 from typing import Any, Mapping
 
 from harness.runtime.types import Snapshot, StepContext
+
+_MAX_PROMPT_CHARS = 60_000
+_MULTI_NL_RE = re.compile(r"\n{3,}")
+_TRAILING_WS_RE = re.compile(r"[ \t]+\n")
 
 
 def compress_context(
@@ -32,7 +37,13 @@ def compress_context(
       `default_prompt` để ưu tiên độ an toàn? Mục tiêu là giảm 30–60% token đầu vào để tiến sát ngưỡng
       thưởng chi phí `+5` (`T <= 0,5 × T₀`) mà không làm giảm tỷ lệ vượt phòng `A`.
     """
-    # [Bước TODO 5.1]: Tùy chọn tối ưu — cắt bớt các dòng nhiễu lặp lại trong `default_prompt`
-    # nhưng giữ trọn `refs` hiện hành, `<delegation>`, `<verified_facts>` và cảnh báo `alerts`.
     _ = (snapshot, route, ctx)
-    return default_prompt
+    if not isinstance(default_prompt, str) or not default_prompt.strip():
+        return default_prompt
+    cleaned = _TRAILING_WS_RE.sub("\n", default_prompt)
+    cleaned = _MULTI_NL_RE.sub("\n\n", cleaned).strip()
+    if not cleaned:
+        return default_prompt[:_MAX_PROMPT_CHARS]
+    if len(cleaned) > _MAX_PROMPT_CHARS:
+        return cleaned[:_MAX_PROMPT_CHARS]
+    return cleaned
